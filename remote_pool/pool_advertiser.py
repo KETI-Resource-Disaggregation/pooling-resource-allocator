@@ -26,7 +26,7 @@
    · Reclaimed 도달 후에는 spec.reclaim 이 내려가야 다시 Allocatable 로 복귀한다(플래핑 방지).
 
    env: POOL(remote-gpu-01), NODE(gpu-node-01), RES(keti.re.kr/remote-lsu), INTERVAL(0.5),
-        EVENT_NS(kraken-demo), LOG(/tmp/kraken_lease.log)
+        LOG(/tmp/kraken_lease.log) — 이벤트 ns 는 default 고정(내부 시험)
 """
 import json, os, subprocess, sys, time
 
@@ -34,11 +34,48 @@ POOL = os.environ.get("POOL", "remote-gpu-01")
 NODE = os.environ.get("NODE", "gpu-node-01")
 RES = os.environ.get("RES", "keti.re.kr/remote-lsu")
 INTERVAL = float(os.environ.get("INTERVAL", "0.5"))
-EVENT_NS = os.environ.get("EVENT_NS", "kraken-demo")
+# [내부 시험 0-C] EVENT_NS 잔재 제거 — 이벤트는 default 고정(내부 시험 수정). 죽은 ns 참조였다
 LOG = os.environ.get("LOG", "/tmp/kraken_lease.log")
 RESP = RES.replace("/", "~1")
 
 PH_ALLOC, PH_PENDING, PH_DONE = "Allocatable", "ReclaimPending", "Reclaimed"
+
+# ── [내부 시험 2부] 전송 계층 — in-cluster API 직호출 ─────────────────────────
+#   kubectl 서브프로세스는 호출당 fork+exec 로 **대기 모드에서만 CPU 26%** 를
+#   먹었다(0.5s 폴링 실측). 사이드카(SA 토큰)에서는 표준 라이브러리 HTTP 로
+#   직호출한다 — controller 의 _remote_pools(내부 시험)와 같은 패턴.
+#   SA 가 없으면(호스트 수동 실행) kubectl 로 폴백해 기존 사용법을 보존한다.
+import ssl as _ssl
+import urllib.request as _ur
+import urllib.error as _ue
+
+_SA = "/var/run/secrets/kubernetes.io/serviceaccount"
+_INCLUSTER = bool(os.environ.get("KUBERNETES_SERVICE_HOST")) and os.path.exists(_SA + "/token")
+if _INCLUSTER:
+    _API = "https://%s:%s" % (os.environ["KUBERNETES_SERVICE_HOST"],
+                              os.environ.get("KUBERNETES_SERVICE_PORT", "443"))
+    _CTX = _ssl.create_default_context(cafile=_SA + "/ca.crt")
+
+
+def _tok():
+    return open(_SA + "/token").read().strip()
+
+
+def kapi(method, path, body=None, content_type="application/json"):
+    """(status:int, json|None). 4xx/5xx 도 status 로 돌려준다(예외 아님)."""
+    req = _ur.Request(_API + path, method=method,
+                      data=(json.dumps(body).encode() if body is not None else None),
+                      headers={"Authorization": "Bearer " + _tok(),
+                               "Content-Type": content_type})
+    try:
+        with _ur.urlopen(req, timeout=10, context=_CTX) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else None)
+    except _ue.HTTPError as e:
+        return e.code, None
+    except Exception:
+        return 0, None                    # 네트워크 계열 — 일시 실패로 취급
+
 
 
 def kc(args, inp=None):
@@ -59,48 +96,87 @@ def log(*a):
 
 
 def emit(reason, msg, warn=False):
-    """A-4 규격 이벤트 — 회수 진행을 표준 K8s Event 로 낸다."""
+    """A-4 규격 이벤트 — 회수 진행을 표준 K8s Event 로 낸다.
+
+    [내부 시험 1부] ★두 결함 수정 — 이 경로는 **한 번도 발행에 성공한 적이 없었다**:
+      ① EVENT_NS 기본값(kraken-demo)이 현 클러스터에 없음(내부 시험 재생성 때
+        소멸) → NotFound 전건 실패. Node 이벤트는 "default" 에 낸다(내부 시험 규칙).
+      ② involvedObject 에 namespace 를 넣었었다 — Node 는 클러스터 스코프라
+        namespace 가 없어야 한다(mode_event.py 422 와 같은 계열).
+    실패를 stderr 로 드러낸다(T-5 — 조용히 버리면 '발행 코드 있음'이 '발행됨'으로 읽힌다).
+    """
     ev = {"apiVersion": "v1", "kind": "Event",
-          "metadata": {"generateName": "kraken-remotepool-", "namespace": EVENT_NS},
+          "metadata": {"generateName": "kraken-remotepool-", "namespace": "default"},
           "type": "Warning" if warn else "Normal", "reason": reason, "message": msg,
-          "involvedObject": {"kind": "Node", "name": NODE, "namespace": EVENT_NS},
+          "involvedObject": {"kind": "Node", "name": NODE},
           "source": {"component": "kraken-pool-advertiser"}, "action": reason}
-    subprocess.run(["kubectl", "create", "-f", "-"], input=json.dumps(ev),
-                   text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if _INCLUSTER:
+        st, _ = kapi("POST", "/api/v1/namespaces/default/events", ev)
+        if st not in (200, 201):
+            print("[pool][경고] 이벤트 발행 실패 reason=%s: HTTP %s" % (reason, st), flush=True)
+        return
+    r = subprocess.run(["kubectl", "create", "-f", "-"], input=json.dumps(ev),
+                       text=True, capture_output=True)
+    if r.returncode != 0:
+        print("[pool][경고] 이벤트 발행 실패 reason=%s: %s"
+              % (reason, (r.stderr or "").strip()[:160]), flush=True)
 
 
 def get_pool():
+    """반환: (pool|None, notfound:bool). [내부 시험 2부] CR '진짜 삭제'(NotFound)와
+    일시 조회 실패를 가른다 — 전자는 광고를 거두고 대기로, 후자는 현 광고 유지."""
+    if _INCLUSTER:
+        st, body = kapi("GET", f"/apis/keti.re.kr/v1alpha1/remotepools/{POOL}")
+        if st == 200 and body:
+            return body, False
+        return None, (st == 404)
     r = kc(["get", "remotepool", POOL, "-o", "json"])
     if r.returncode != 0:
-        return None
+        return None, ("NotFound" in (r.stderr or ""))
     try:
-        return json.loads(r.stdout)
+        return json.loads(r.stdout), False
     except Exception:
-        return None                      # 손상 → 현 광고 유지
+        return None, False               # 손상 → 현 광고 유지
 
 
 def advertise(units):
     for sub in ("capacity", "allocatable"):
-        kc(["patch", "node", NODE, "--subresource=status", "--type=json",
-            "-p", json.dumps([{"op": "add", "path": f"/status/{sub}/{RESP}", "value": str(units)}])])
+        patch = [{"op": "add", "path": f"/status/{sub}/{RESP}", "value": str(units)}]
+        if _INCLUSTER:
+            kapi("PATCH", f"/api/v1/nodes/{NODE}/status", patch,
+                 content_type="application/json-patch+json")
+        else:
+            kc(["patch", "node", NODE, "--subresource=status", "--type=json",
+                "-p", json.dumps(patch)])
 
 
 def unadvertise():
     for sub in ("capacity", "allocatable"):
-        kc(["patch", "node", NODE, "--subresource=status", "--type=json",
-            "-p", json.dumps([{"op": "remove", "path": f"/status/{sub}/{RESP}"}])])
+        patch = [{"op": "remove", "path": f"/status/{sub}/{RESP}"}]
+        if _INCLUSTER:
+            kapi("PATCH", f"/api/v1/nodes/{NODE}/status", patch,
+                 content_type="application/json-patch+json")
+        else:
+            kc(["patch", "node", NODE, "--subresource=status", "--type=json",
+                "-p", json.dumps(patch)])
 
 
 def remote_pods():
     """RES 를 요청한 Running 파드 → {podUid: (name, ns, lsu)}."""
-    r = kc(["get", "pods", "-A", "-o", "json"])
     out = {}
-    if r.returncode != 0:
-        return None                      # 조회 실패 → 호출자가 현 상태 유지(반납 오판 방지)
-    try:
-        items = json.loads(r.stdout).get("items", [])
-    except Exception:
-        return None
+    if _INCLUSTER:
+        st, body = kapi("GET", "/api/v1/pods?limit=500")
+        if st != 200 or body is None:
+            return None                  # 조회 실패 → 현 상태 유지(반납 오판 방지)
+        items = body.get("items", [])
+    else:
+        r = kc(["get", "pods", "-A", "-o", "json"])
+        if r.returncode != 0:
+            return None
+        try:
+            items = json.loads(r.stdout).get("items", [])
+        except Exception:
+            return None
     for p in items:
         if p.get("status", {}).get("phase") != "Running":
             continue
@@ -118,8 +194,13 @@ def remote_pods():
 def force_drain(leases):
     """유예 초과 → lease 보유 파드 강제 종료. 즉시 회수(grace=0) 분기도 이 경로."""
     for l in leases:
-        kc(["delete", "pod", l["tenant"], "-n", l.get("podNamespace", "default"),
-            "--force", "--grace-period=0"])
+        ns = l.get("podNamespace", "default")
+        if _INCLUSTER:
+            kapi("DELETE", f"/api/v1/namespaces/{ns}/pods/{l['tenant']}"
+                 "?gracePeriodSeconds=0")
+        else:
+            kc(["delete", "pod", l["tenant"], "-n", ns,
+                "--force", "--grace-period=0"])
         log(f"{time.time():.2f}", "FORCE_DRAIN", l["tenant"], f"ns={l.get('podNamespace')}")
 
 
@@ -136,14 +217,34 @@ def patch_status(phase, units, leases, generation, conds, started=None, complete
         st["reclaimStartedAt"] = started
     if completed:
         st["reclaimCompletedAt"] = completed
-    kc(["patch", "remotepool", POOL, "--subresource=status", "--type=merge",
-        "-p", json.dumps({"status": st})])
+    if _INCLUSTER:
+        kapi("PATCH", f"/apis/keti.re.kr/v1alpha1/remotepools/{POOL}/status",
+             {"status": st}, content_type="application/merge-patch+json")
+    else:
+        kc(["patch", "remotepool", POOL, "--subresource=status", "--type=merge",
+            "-p", json.dumps({"status": st})])
 
 
 def main():
-    pool = get_pool()
-    if not pool:
-        sys.exit("RemotePool 없음")
+    """[내부 시험 2부] CR 대기 루프 — "CR 만 올리면 붙는다"를 성립시킨다.
+    CR 이 없으면 종료하지 않고 INTERVAL(기존 폴링 상수 재사용)로 기다린다.
+    CR 이 생기면 serve() 로 광고·리스·회수를 돌리고, CR 이 삭제되면(NotFound)
+    광고를 거두고 다시 대기로 돌아온다. 상주(사이드카) 전제의 구조다."""
+    announced = False
+    while True:
+        pool, notfound = get_pool()
+        if pool is None:
+            if not announced:
+                log(f"# WAIT pool={POOL} — CR 대기 중(주기 {INTERVAL}s, 상주 모드)")
+                announced = True
+            time.sleep(INTERVAL)
+            continue
+        announced = False
+        serve(pool)                      # CR 삭제(NotFound) 시 리턴 → 다시 대기
+        time.sleep(INTERVAL)
+
+
+def serve(pool):
     spec_units = pool["spec"]["compute"]["units"]
     advertised = spec_units
     advertise(advertised)
@@ -155,9 +256,13 @@ def main():
 
     while True:
         time.sleep(INTERVAL)
-        pool = get_pool()
+        pool, notfound = get_pool()
         if pool is None:
-            log(f"{time.time():.2f}", "CR_READ_FAIL", "현 광고 유지")
+            if notfound:                   # [내부 시험] CR 진짜 삭제 → 광고 거두고 대기로
+                unadvertise()
+                log(f"{time.time():.2f}", "CR_DELETED", "광고 제거 → CR 대기로 복귀")
+                return
+            log(f"{time.time():.2f}", "CR_READ_FAIL", "현 광고 유지(일시 실패)")
             continue                       # 안전장치: 광고 건드리지 않음
         gen = pool["metadata"].get("generation", 0)
         want_reclaim = bool(pool["spec"].get("reclaim", False))
