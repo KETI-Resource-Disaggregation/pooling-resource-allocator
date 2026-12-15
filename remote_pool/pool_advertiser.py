@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""[내부 시험→94] KETI 원격 풀 광고·lease·회수 컨트롤러 (본체, CRD 기준 정본).
+"""KETI 원격 풀 광고·lease·회수 컨트롤러 (본체, CRD 기준 원본).
 
-   RemotePool CR → 232 node 확장리소스 광고 + lease 발급(진실 원천) + 반납 감지 + ★회수 핸드셰이크.
-   ★lease = 점유의 진실 원천(소비 노드에 원격 디바이스가 물리적으로 없으므로 kubelet 카운트 불신).
+   RemotePool CR → gpu-node-01 node 확장리소스 광고 + lease 발급(진실 원천) + 반납 감지 + 회수 핸드셰이크.
+   lease = 점유의 진실 원천(소비 노드에 원격 디바이스가 물리적으로 없으므로 kubelet 카운트 불신).
    반납 = podresources 대신 pod liveness 폴링(Turnaround Booster 계열, booster._poll_loop 재사용 패턴).
 
-   ── [내부 시험] 회수 핸드셰이크 (표준 K8s spec=desired / status=observed) ─────────────
+   ── 회수 핸드셰이크 (표준 K8s spec=desired / status=observed) ─────────────
    provider(원격 자원 제공자 자리)가 쓰는 것 : spec.reclaim, spec.reclaimGracePeriodSeconds
    KETI 컨트롤러가 쓰는 것        : status.phase, conditions, observedGeneration, 시각
 
@@ -18,7 +18,7 @@
    유예 정책 하나로 두 분기를 덮는다:
      reclaimGracePeriodSeconds > 0 → 예고형(드레인 후 강제)
      reclaimGracePeriodSeconds = 0 → 즉시형(대기 없이 강제)
-   → 원격 자원 제공자의 "회수 예고 가능?" 답을 기다리지 않고 구현을 완비할 수 있다(A-1 §확인필요 2).
+   → 원격 자원 제공자의 "회수 예고 가능?" 답을 기다리지 않고 구현을 완비할 수 있다(A-1 2).
 
    ── 안전장치 (capability_watcher 의 규약 계승) ────────────────────────────────
    · 광고 **축소만 자동**. spec.compute.units 가 늘어도 자동 확대하지 않고 로그만 남긴다.
@@ -26,7 +26,7 @@
    · Reclaimed 도달 후에는 spec.reclaim 이 내려가야 다시 Allocatable 로 복귀한다(플래핑 방지).
 
    env: POOL(remote-gpu-01), NODE(gpu-node-01), RES(keti.re.kr/remote-lsu), INTERVAL(0.5),
-        LOG(/tmp/kraken_lease.log) — 이벤트 ns 는 default 고정(내부 시험)
+        LOG(/tmp/kraken_lease.log) — 이벤트 ns 는 default 고정
 """
 import json, os, subprocess, sys, time
 
@@ -34,16 +34,16 @@ POOL = os.environ.get("POOL", "remote-gpu-01")
 NODE = os.environ.get("NODE", "gpu-node-01")
 RES = os.environ.get("RES", "keti.re.kr/remote-lsu")
 INTERVAL = float(os.environ.get("INTERVAL", "0.5"))
-# [내부 시험 0-C] EVENT_NS 잔재 제거 — 이벤트는 default 고정(내부 시험 수정). 죽은 ns 참조였다
+# EVENT_NS 잔재 제거 — 이벤트는 default 고정(수정). 죽은 ns 참조였다
 LOG = os.environ.get("LOG", "/tmp/kraken_lease.log")
 RESP = RES.replace("/", "~1")
 
 PH_ALLOC, PH_PENDING, PH_DONE = "Allocatable", "ReclaimPending", "Reclaimed"
 
-# ── [내부 시험 2부] 전송 계층 — in-cluster API 직호출 ─────────────────────────
+# ── 전송 계층 — in-cluster API 직호출 ─────────────────────────
 #   kubectl 서브프로세스는 호출당 fork+exec 로 **대기 모드에서만 CPU 26%** 를
 #   먹었다(0.5s 폴링 실측). 사이드카(SA 토큰)에서는 표준 라이브러리 HTTP 로
-#   직호출한다 — controller 의 _remote_pools(내부 시험)와 같은 패턴.
+#   직호출한다 — controller 의 _remote_pools와 같은 패턴.
 #   SA 가 없으면(호스트 수동 실행) kubectl 로 폴백해 기존 사용법을 보존한다.
 import ssl as _ssl
 import urllib.request as _ur
@@ -98,9 +98,9 @@ def log(*a):
 def emit(reason, msg, warn=False):
     """A-4 규격 이벤트 — 회수 진행을 표준 K8s Event 로 낸다.
 
-    [내부 시험 1부] ★두 결함 수정 — 이 경로는 **한 번도 발행에 성공한 적이 없었다**:
-      ① EVENT_NS 기본값(kraken-demo)이 현 클러스터에 없음(내부 시험 재생성 때
-        소멸) → NotFound 전건 실패. Node 이벤트는 "default" 에 낸다(내부 시험 규칙).
+    두 결함 수정 — 이 경로는 **한 번도 발행에 성공한 적이 없었다**:
+      ① EVENT_NS 기본값(kraken-demo)이 현 클러스터에 없음(시험 재생성 때
+        소멸) → NotFound 전건 실패. Node 이벤트는 "default" 에 낸다(규칙).
       ② involvedObject 에 namespace 를 넣었었다 — Node 는 클러스터 스코프라
         namespace 가 없어야 한다(mode_event.py 422 와 같은 계열).
     실패를 stderr 로 드러낸다(T-5 — 조용히 버리면 '발행 코드 있음'이 '발행됨'으로 읽힌다).
@@ -123,7 +123,7 @@ def emit(reason, msg, warn=False):
 
 
 def get_pool():
-    """반환: (pool|None, notfound:bool). [내부 시험 2부] CR '진짜 삭제'(NotFound)와
+    """반환: (pool|None, notfound:bool). CR '진짜 삭제'(NotFound)와
     일시 조회 실패를 가른다 — 전자는 광고를 거두고 대기로, 후자는 현 광고 유지."""
     if _INCLUSTER:
         st, body = kapi("GET", f"/apis/keti.re.kr/v1alpha1/remotepools/{POOL}")
@@ -226,7 +226,7 @@ def patch_status(phase, units, leases, generation, conds, started=None, complete
 
 
 def main():
-    """[내부 시험 2부] CR 대기 루프 — "CR 만 올리면 붙는다"를 성립시킨다.
+    """CR 대기 루프 — "CR 만 올리면 붙는다"를 성립시킨다.
     CR 이 없으면 종료하지 않고 INTERVAL(기존 폴링 상수 재사용)로 기다린다.
     CR 이 생기면 serve() 로 광고·리스·회수를 돌리고, CR 이 삭제되면(NotFound)
     광고를 거두고 다시 대기로 돌아온다. 상주(사이드카) 전제의 구조다."""
@@ -258,7 +258,7 @@ def serve(pool):
         time.sleep(INTERVAL)
         pool, notfound = get_pool()
         if pool is None:
-            if notfound:                   # [내부 시험] CR 진짜 삭제 → 광고 거두고 대기로
+            if notfound:                   # CR 진짜 삭제 → 광고 거두고 대기로
                 unadvertise()
                 log(f"{time.time():.2f}", "CR_DELETED", "광고 제거 → CR 대기로 복귀")
                 return
@@ -302,7 +302,7 @@ def serve(pool):
                 phase = PH_PENDING
                 started = now_rfc3339()
                 pending_since = time.time()
-                advertised = leased        # ★여유분 즉시 회수 = 신규 유입 차단
+                advertised = leased        # 여유분 즉시 회수 = 신규 유입 차단
                 if advertised > 0:
                     advertise(advertised)
                 else:

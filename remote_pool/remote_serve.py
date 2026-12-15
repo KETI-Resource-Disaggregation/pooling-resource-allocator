@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""[내부 시험] 233 원격 GPU 실행 서버 — 요청 단위 실행(1GbE: 프롬프트 in / 결과 out, 페이로드 작음).
+"""remote-node-01 원격 GPU 실행 서버 — 요청 단위 실행(1GbE: 프롬프트 in / 결과 out, 페이로드 작음).
    기준 워크로드 = resnet50 inference fp16 (catalog reference_workload, weights=None=다운로드 불요).
-   232의 게이트(gate_core)가 이 서버로 요청을 포워딩한다. 이 서버는 실행만(제어는 게이트).
+   gpu-node-01의 게이트(gate_core)가 이 서버로 요청을 포워딩한다. 이 서버는 실행만(제어는 게이트).
    실행: ctr -n k8s.io run --rm --gpus 0 --mount .../remote_serve.py ... kraken-infer:opt \
            python3 /work/remote_serve.py
    env: PORT(기본 8095), BATCH(기본 8), MODEL(resnet50).

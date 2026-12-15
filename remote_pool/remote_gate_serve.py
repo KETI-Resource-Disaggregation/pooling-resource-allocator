@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""[내부 시험] 232 원격 게이트 — 232 파드/클라이언트 → (이 게이트, gate_core WC 시간제어) → 233 실행서버.
-   ★gate_core 재사용(내부 시험 WC). run_fn = 233 으로 HTTP 포워딩(요청 단위). npu_gate_serve 미러.
-   제어점은 232(요청 유입), 실행은 233. 두 테넌트 비율 분할 + 네트워크 왕복이 제어에 얹힘.
-   env: PORT(8096), REMOTE_URL(http://<INTERNAL-IP-233>:8095/infer), RATIOS("A:0.7,B:0.3"),
+"""gpu-node-01 원격 게이트 — gpu-node-01 파드/클라이언트 → (이 게이트, gate_core WC 시간제어) → remote-node-01 실행서버.
+   gate_core 재사용(WC). run_fn = remote-node-01 으로 HTTP 포워딩(요청 단위). npu_gate_serve 미러.
+   제어점은 gpu-node-01(요청 유입), 실행은 remote-node-01. 두 테넌트 비율 분할 + 네트워크 왕복이 제어에 얹힘.
+   env: PORT(8096), REMOTE_URL(http://<REMOTE-NODE-IP>:8095/infer), RATIOS("A:0.7,B:0.3"),
         BUDGET_US(100000), TICK_S(0.05), WORK_CONSERVING(1).
 """
 import json, os, sys, threading, time, urllib.request
@@ -22,7 +22,7 @@ for _c in _GC_CANDS:
         break
 from gate_core import GateCore
 
-REMOTE = os.environ.get("REMOTE_URL", "http://<INTERNAL-IP-233>:8095/infer")
+REMOTE = os.environ.get("REMOTE_URL", "http://<REMOTE-NODE-IP>:8095/infer")
 PORT = int(os.environ.get("PORT", "8096"))
 BUDGET_US = int(os.environ.get("BUDGET_US", "100000"))
 TICK_S = float(os.environ.get("TICK_S", "0.05"))
@@ -35,7 +35,7 @@ class Req:
 
 
 def run_fn(req):
-    """★원격 실행: 233 서버로 포워딩(요청 단위). gate_core 가 이 호출의 wall-clock 을 청구."""
+    """원격 실행: remote-node-01 서버로 포워딩(요청 단위). gate_core 가 이 호출의 wall-clock 을 청구."""
     body = json.dumps({"batch": req.batch}).encode()
     r = urllib.request.Request(REMOTE, data=body, headers={"Content-Type": "application/json"})
     req.out = json.load(urllib.request.urlopen(r, timeout=60))

@@ -3,8 +3,8 @@ kind: RemotePool
 metadata: {name: remote-gpu-01}
 spec:
   schemaVersion: "1.0"
-  providerHost: "<INTERNAL-IP-233>"
-  gateUrl: "http://<INTERNAL-IP-232>:8096/infer"
+  providerHost: "<REMOTE-NODE-IP>"
+  gateUrl: "http://<CONTROL-NODE-IP>:8096/infer"
   device: {uuid: "remote-gpu-01", kind: gpu, model: "NVIDIA GeForce RTX 5090", vendor: nvidia, remote: true}
   compute: {units: 29, unitKind: lsu, concurrency: {mps: false, mig: false}}
   memory: {capacityMb: 32607}
