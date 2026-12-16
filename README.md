@@ -94,3 +94,10 @@ kubelet의 디바이스 상태를 신뢰할 수 없다. 따라서 배정과 반�
 | `workload-profiler` | 워크로드 분류 · 페어링 판정 · 종료 감지 |
 | `pooling-device-plugin` | Kubernetes 자원 광고 · 배정 · 자동 배선 |
 | `pooling-resource-deallocator` | 자원 반납 지연 측정 · 단축 |
+
+---
+
+## 라이선스
+
+- [Apache License 2.0](LICENSE)
+- 저작권: 한국전자기술연구원(KETI) — [NOTICE](NOTICE) 참고
